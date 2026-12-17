@@ -30,3 +30,9 @@ Thumbs.db
 *.log
 *.tmp
 
+
+# main.py --dry-run 的预览
+preview.html
+
+# 上次成功运行的时间（两天一次用）
+last_sent.txt

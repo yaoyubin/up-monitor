@@ -1,5 +1,7 @@
 import asyncio
 import aiohttp
+import html
+import sys
 import time
 import os
 import json
@@ -11,12 +13,15 @@ from dotenv import load_dotenv
 from bilibili_api import user
 from googleapiclient.discovery import build
 from up_list import TARGET_UIDS, UP_LIST, KEYWORDS, NO_FILTER_UIDS, UP_NAME_MAP, YOUTUBE_CHANNELS, YOUTUBE_NO_FILTER_CHANNELS
+from summarize import summarize_videos, summary_html, video_url
 
 # 加载 .env 文件中的环境变量
 load_dotenv()
 
 # ================= 配置区域 =================
 
+INTERVAL_DAYS = 2  # 每几天发一次。launchd 仍每天 16:00 唤起，没到日子就直接退出
+LAST_SENT_FILE = "last_sent.txt"  # 上次成功运行的时间戳
 HISTORY_DAYS = 14 # 记忆保留时间稍微拉长一点，防止周报重复
 CONCURRENCY_LIMIT = 2  # 降低并发数，避免触发风控
 # ===========================================
@@ -65,29 +70,33 @@ class HistoryManager:
 
 memory = HistoryManager()
 
+def read_last_sent():
+    """上次成功运行的时间戳；没有记录返回 None"""
+    try:
+        with open(LAST_SENT_FILE, encoding="utf-8") as f:
+            return float(f.read())
+    except (OSError, ValueError):
+        return None
+
+def is_due(last_sent, now):
+    """按日历日期算，几点跑的、Mac 睡眠后晚了几小时补跑都不影响"""
+    if last_sent is None:
+        return True
+    days = (datetime.date.fromtimestamp(now) - datetime.date.fromtimestamp(last_sent)).days
+    return days >= INTERVAL_DAYS
+
 def get_time_config():
-    """【新功能】根据今天是星期几，决定抓取策略"""
-    # 获取当前美国西部时间 (PST, UTC-8)
-    utc_now = datetime.datetime.utcnow()
-    pst_now = utc_now - datetime.timedelta(hours=8)
-    weekday = pst_now.weekday() # 0是周一, ..., 6是周日
-    
-    current_timestamp = time.time()
-    
-    if weekday == 5: # 如果是周六
-        print("今天是周六（美国西部时间），执行【周报】模式，抓取过去 7 天...")
-        return {
-            "title": "UGC监控周报 (Past 7 Days)",
-            "window": 7 * 24 * 3600,
-            "now": current_timestamp
-        }
-    else: # 其他6天（周日到周五）都是日报模式
-        print("今天执行【日报】模式，抓取过去 1 天...")
-        return {
-            "title": "UGC监控日报",
-            "window": 26 * 3600, # 设置26小时，稍微多一点防止漏掉边界
-            "now": current_timestamp
-        }
+    """抓取策略：从上次成功运行到现在，多留 2 小时防止漏掉边界（重复的由 history 去重）"""
+    now = time.time()
+    last_sent = read_last_sent()
+    window = INTERVAL_DAYS * 24 * 3600 if last_sent is None else now - last_sent
+    window = min(window + 2 * 3600, HISTORY_DAYS * 24 * 3600)
+    print(f"抓取过去 {window / 3600:.0f} 小时...")
+    return {
+        "title": "UGC监控日报",
+        "window": window,
+        "now": now
+    }
 
 async def fetch_videos_from_up(uid, semaphore, retry_count=3):
     """获取UP主视频，带重试机制"""
@@ -253,6 +262,26 @@ async def filter_content(video_data, time_config, up_uid=None, platform='bilibil
 
     return True
 
+def build_body(videos, alert=None):
+    """日报正文：先列全部「UP 主：标题」当目录，再逐条放标题和总结，两边编号一致"""
+    toc = ""
+    body = ""
+    for v in videos:
+        title = html.escape(v['title'])
+        # 格式化一下时间，比如 [01-05]
+        time_str = time.strftime("%m-%d", time.localtime(v['created']))
+        platform_tag = "[YouTube]" if v.get('platform', 'bilibili') == 'youtube' else "[B站]"
+        
+        # 目录和正文共用：「UP 主：标题」，标题带视频链接
+        entry = f"<b>{html.escape(v['author'])}</b>：<a href='{video_url(v)}'>{title}</a>"
+        
+        toc += f"<li style='margin:3px 0'>{entry}</li>"
+        body += f"<li style='margin-bottom:16px'>[{time_str}] {platform_tag} {entry}{summary_html(v)}</li>"
+    
+    msg = f"<p style='color:#cf222e'>⚠️ {html.escape(alert)}</p>" if alert else ""
+    return (msg + f"<div><b>目录（{len(videos)} 个视频）</b></div><ol>{toc}</ol>"
+            + f"<hr style='border:none;border-top:1px solid #d0d7de;margin:16px 0'><ol>{body}</ol>")
+
 async def send_notification(content, title_prefix):
     """使用Gmail SMTP发送邮件通知"""
     sender_email = os.environ.get("GMAIL_SENDER")
@@ -314,7 +343,11 @@ async def send_notification(content, title_prefix):
         traceback.print_exc()
         return False
 
-async def main():
+async def main(dry_run=False, force=False):
+    if not (dry_run or force) and not is_due(read_last_sent(), time.time()):
+        print(f"{datetime.datetime.now():%Y-%m-%d %H:%M} 距上次不到 {INTERVAL_DAYS} 天，今天不发。")
+        return
+    
     # 1. 获取今日策略 (周报 vs 日报)
     config = get_time_config()
     
@@ -380,8 +413,8 @@ async def main():
             for v in result:
                 video_id = v['video_id']
                 
-                # 记忆去重（使用 "yt:video_id" 格式）
-                if memory.is_processed(video_id):
+                # 记忆去重（history 里存的是 "yt:video_id" 格式，查询时要带前缀）
+                if memory.is_processed(f"yt:{video_id}"):
                     continue
                 
                 # 传入 config 和 Channel ID 进行过滤判断
@@ -396,33 +429,31 @@ async def main():
         # 按发布时间倒序排列 (新的在前)
         valid_videos.sort(key=lambda x: x['created'], reverse=True)
         
-        msg = "<ul>"
-        for v in valid_videos:
-            # 格式化一下时间，比如 [01-05]
-            time_str = time.strftime("%m-%d", time.localtime(v['created']))
-            platform = v.get('platform', 'bilibili')
-            
-            if platform == 'youtube':
-                video_id = v['video_id']
-                video_url = f"https://www.youtube.com/watch?v={video_id}"
-                platform_tag = "[YouTube]"
-            else:
-                video_id = v['bvid']
-                video_url = f"https://www.bilibili.com/video/{video_id}"
-                platform_tag = "[B站]"
-            
-            msg += f"<li style='margin-bottom:8px'>[{time_str}] {platform_tag} <b>{v['author']}</b>: <a href='{video_url}'>{v['title']}</a></li>"
-        msg += "</ul>"
+        # 逐条总结（Claude Code 订阅模式）；失败不影响日报本身
+        alert = await asyncio.to_thread(summarize_videos, valid_videos)
+        
+        msg = build_body(valid_videos, alert)
+        
+        if dry_run:
+            with open("preview.html", "w", encoding="utf-8") as f:
+                f.write(f"<meta charset='utf-8'><h3>{config['title']}</h3>{msg}")
+            print(f"【预览】未发邮件、未更新记忆库，共 {len(valid_videos)} 条，见 preview.html")
+            return
         
         success = await send_notification(msg, config['title'])
         if success:
             print(f"推送成功！共 {len(valid_videos)} 条")
         else:
-            print(f"推送失败！共 {len(valid_videos)} 条（请查看上方错误信息）")
+            print(f"推送失败！共 {len(valid_videos)} 条（请查看上方错误信息）。不更新记录，明天重试")
+            return
     else:
         print("没有符合条件的新视频。")
 
     memory.save_and_clean()
+    with open(LAST_SENT_FILE, "w", encoding="utf-8") as f:
+        f.write(str(config['now']))
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    # --dry-run：只生成 preview.html，不发邮件、不更新 history.json
+    # --force：不管有没有到日子，立刻跑并发邮件
+    asyncio.run(main(dry_run="--dry-run" in sys.argv, force="--force" in sys.argv))
